@@ -258,9 +258,20 @@ public static class ValidateCommand
         }
 
         // Pre-create CopilotClients for each plugin (with --plugin-dir)
+        // If the CLI doesn't support --plugin-dir, gracefully disable plugin runs.
         foreach (var (pluginRoot, _) in pluginGroups)
         {
-            await AgentRunner.GetPluginClient(pluginRoot, config.Verbose);
+            try
+            {
+                await AgentRunner.GetPluginClient(pluginRoot, config.Verbose);
+            }
+            catch (IOException ex) when (ex.Message.Contains("plugin-dir", StringComparison.OrdinalIgnoreCase))
+            {
+                Console.WriteLine("\x1b[33m⚠  CLI does not support --plugin-dir; plugin-context runs will be skipped.\x1b[0m");
+                Console.WriteLine($"\x1b[2m   ({ex.Message.ReplaceLineEndings(" ").Trim()})\x1b[0m");
+                config.PluginRunsEnabled = false;
+                break;
+            }
         }
 
         if (config.Runs < 5)
@@ -544,7 +555,8 @@ public static class ValidateCommand
 
         var baselineRuns = runResults.Select(r => r.Baseline).ToList();
         var isolatedRuns = runResults.Select(r => r.SkilledIsolated).ToList();
-        var pluginRuns = runResults.Select(r => r.SkilledPlugin).ToList();
+        var pluginRuns = runResults.Select(r => r.SkilledPlugin).Where(r => r is not null).Cast<RunResult>().ToList();
+        bool hasPluginRuns = pluginRuns.Count > 0;
         var perRunPairwise = runResults.Select(r => r.Pairwise).ToList();
 
         // Per-run improvement scores — effective score is min(isolated, plugin)
@@ -553,46 +565,54 @@ public static class ValidateCommand
         for (int i = 0; i < baselineRuns.Count; i++)
         {
             var isoComp = Comparator.CompareScenario(scenario.Name, baselineRuns[i], isolatedRuns[i], perRunPairwise[i]);
-            var plgComp = Comparator.CompareScenario(scenario.Name, baselineRuns[i], pluginRuns[i]);
             perRunIsolatedScores.Add(isoComp.ImprovementScore);
-            perRunPluginScores.Add(plgComp.ImprovementScore);
+            if (hasPluginRuns)
+            {
+                var plgComp = Comparator.CompareScenario(scenario.Name, baselineRuns[i], pluginRuns[i]);
+                perRunPluginScores.Add(plgComp.ImprovementScore);
+            }
         }
 
-        var perRunScores = perRunIsolatedScores
-            .Zip(perRunPluginScores, (iso, plg) => Math.Min(iso, plg))
-            .ToList();
+        var perRunScores = hasPluginRuns
+            ? perRunIsolatedScores.Zip(perRunPluginScores, (iso, plg) => Math.Min(iso, plg)).ToList()
+            : perRunIsolatedScores;
 
         var avgBaseline = AverageResults(baselineRuns);
         var avgIsolated = AverageResults(isolatedRuns);
-        var avgPlugin = AverageResults(pluginRuns);
+        RunResult? avgPlugin = hasPluginRuns ? AverageResults(pluginRuns) : null;
         var bestPairwise = perRunPairwise.FirstOrDefault(pw => pw?.PositionSwapConsistent == true)
             ?? perRunPairwise.FirstOrDefault();
 
-        // Two comparisons
         var isoComparison = Comparator.CompareScenario(scenario.Name, avgBaseline, avgIsolated, bestPairwise);
-        var plgComparison = Comparator.CompareScenario(scenario.Name, avgBaseline, avgPlugin);
+        ScenarioComparison? plgComparison = avgPlugin is not null
+            ? Comparator.CompareScenario(scenario.Name, avgBaseline, avgPlugin)
+            : null;
 
         // Build the combined ScenarioComparison
+        var effectiveScore = plgComparison is not null
+            ? Math.Min(isoComparison.ImprovementScore, plgComparison.ImprovementScore)
+            : isoComparison.ImprovementScore;
+        var effectiveBreakdown = plgComparison is not null && isoComparison.ImprovementScore > plgComparison.ImprovementScore
+            ? plgComparison.Breakdown : isoComparison.Breakdown;
+
         var comparison = new ScenarioComparison
         {
             ScenarioName = scenario.Name,
             Baseline = avgBaseline,
             SkilledIsolated = avgIsolated,
             SkilledPlugin = avgPlugin,
-            ImprovementScore = Math.Min(isoComparison.ImprovementScore, plgComparison.ImprovementScore),
+            ImprovementScore = effectiveScore,
             IsolatedImprovementScore = isoComparison.ImprovementScore,
-            PluginImprovementScore = plgComparison.ImprovementScore,
-            Breakdown = isoComparison.ImprovementScore <= plgComparison.ImprovementScore
-                ? isoComparison.Breakdown : plgComparison.Breakdown,
+            PluginImprovementScore = plgComparison?.ImprovementScore ?? isoComparison.ImprovementScore,
+            Breakdown = effectiveBreakdown,
             IsolatedBreakdown = isoComparison.Breakdown,
-            PluginBreakdown = plgComparison.Breakdown,
+            PluginBreakdown = plgComparison?.Breakdown,
             PairwiseResult = bestPairwise,
         };
         comparison.PerRunScores = perRunScores;
 
-        // Aggregate skill activation — BOTH skilled runs independently
+        // Aggregate skill activation — isolated (always present)
         var allIsoActivations = runResults.Select(r => r.SkillActivationIsolated).ToList();
-        var allPlgActivations = runResults.Select(r => r.SkillActivationPlugin).ToList();
 
         comparison.SkillActivationIsolated = new SkillActivationInfo(
             Activated: allIsoActivations.Any(a => a.Activated),
@@ -600,17 +620,22 @@ public static class ValidateCommand
             ExtraTools: allIsoActivations.SelectMany(a => a.ExtraTools).Distinct().ToList(),
             SkillEventCount: allIsoActivations.Sum(a => a.SkillEventCount));
 
-        comparison.SkillActivationPlugin = new SkillActivationInfo(
-            Activated: allPlgActivations.Any(a => a.Activated),
-            DetectedSkills: allPlgActivations.SelectMany(a => a.DetectedSkills).Distinct().ToList(),
-            ExtraTools: allPlgActivations.SelectMany(a => a.ExtraTools).Distinct().ToList(),
-            SkillEventCount: allPlgActivations.Sum(a => a.SkillEventCount));
+        // Aggregate skill activation — plugin (only when plugin runs exist)
+        var allPlgActivations = runResults.Select(r => r.SkillActivationPlugin).Where(a => a is not null).Cast<SkillActivationInfo>().ToList();
+        if (allPlgActivations.Count > 0)
+        {
+            comparison.SkillActivationPlugin = new SkillActivationInfo(
+                Activated: allPlgActivations.Any(a => a.Activated),
+                DetectedSkills: allPlgActivations.SelectMany(a => a.DetectedSkills).Distinct().ToList(),
+                ExtraTools: allPlgActivations.SelectMany(a => a.ExtraTools).Distinct().ToList(),
+                SkillEventCount: allPlgActivations.Sum(a => a.SkillEventCount));
+        }
 
         // Propagate timeout info from any run
         comparison.TimedOut = runResults.Any(r =>
             r.Baseline.Metrics.TimedOut ||
             r.SkilledIsolated.Metrics.TimedOut ||
-            r.SkilledPlugin.Metrics.TimedOut);
+            (r.SkilledPlugin?.Metrics.TimedOut == true));
 
         // Propagate expect_activation from scenario config
         comparison.ExpectActivation = scenario.ExpectActivation;
@@ -621,10 +646,10 @@ public static class ValidateCommand
     private sealed record RunExecutionResult(
         RunResult Baseline,
         RunResult SkilledIsolated,
-        RunResult SkilledPlugin,
+        RunResult? SkilledPlugin,
         PairwiseJudgeResult? Pairwise,
         SkillActivationInfo SkillActivationIsolated,
-        SkillActivationInfo SkillActivationPlugin);
+        SkillActivationInfo? SkillActivationPlugin);
 
     private static async Task<RunExecutionResult> ExecuteRun(
         int runIndex,
@@ -644,74 +669,91 @@ public static class ValidateCommand
             runLog("running agents...");
 
         var pluginRoot = SkillDiscovery.FindPluginRoot(skill.Path);
+        bool runPlugin = config.PluginRunsEnabled && pluginRoot is not null;
 
-        var agentTasks = await Task.WhenAll(
+        var agentTasks = new List<Task<RunMetrics>>
+        {
             // 1. Baseline: no plugin, no skills — vanilla agent
             AgentRunner.RunAgent(new RunOptions(scenario, null, skill.EvalPath, config.Model, config.Verbose,
                 PluginRoot: null, Log: runLog)),
             // 2. Skilled-isolated: single skill only (current behavior)
             AgentRunner.RunAgent(new RunOptions(scenario, skill, skill.EvalPath, config.Model, config.Verbose,
                 PluginRoot: null, Log: runLog)),
+        };
+        if (runPlugin)
+        {
             // 3. Skilled-plugin: entire plugin loaded via --plugin-dir
-            AgentRunner.RunAgent(new RunOptions(scenario, skill, skill.EvalPath, config.Model, config.Verbose,
+            agentTasks.Add(AgentRunner.RunAgent(new RunOptions(scenario, skill, skill.EvalPath, config.Model, config.Verbose,
                 PluginRoot: pluginRoot, Log: runLog)));
-        var baselineMetrics = agentTasks[0];
-        var isolatedMetrics = agentTasks[1];
-        var pluginMetrics = agentTasks[2];
+        }
+        var results = await Task.WhenAll(agentTasks);
+        var baselineMetrics = results[0];
+        var isolatedMetrics = results[1];
+        var pluginMetrics = runPlugin ? results[2] : null;
 
-        // Evaluate assertions on all three runs
+        // Evaluate assertions on all runs
         if (scenario.Assertions is { Count: > 0 })
         {
             baselineMetrics.AssertionResults = await AssertionEvaluator.EvaluateAssertions(scenario.Assertions, baselineMetrics.AgentOutput, baselineMetrics.WorkDir);
             isolatedMetrics.AssertionResults = await AssertionEvaluator.EvaluateAssertions(scenario.Assertions, isolatedMetrics.AgentOutput, isolatedMetrics.WorkDir);
-            pluginMetrics.AssertionResults = await AssertionEvaluator.EvaluateAssertions(scenario.Assertions, pluginMetrics.AgentOutput, pluginMetrics.WorkDir);
+            if (pluginMetrics is not null)
+                pluginMetrics.AssertionResults = await AssertionEvaluator.EvaluateAssertions(scenario.Assertions, pluginMetrics.AgentOutput, pluginMetrics.WorkDir);
         }
 
-        // Evaluate constraints on all three runs
+        // Evaluate constraints on all runs
         var baselineConstraints = AssertionEvaluator.EvaluateConstraints(scenario, baselineMetrics);
         var isolatedConstraints = AssertionEvaluator.EvaluateConstraints(scenario, isolatedMetrics);
-        var pluginConstraints = AssertionEvaluator.EvaluateConstraints(scenario, pluginMetrics);
         baselineMetrics.AssertionResults = [..baselineMetrics.AssertionResults, ..baselineConstraints];
         isolatedMetrics.AssertionResults = [..isolatedMetrics.AssertionResults, ..isolatedConstraints];
-        pluginMetrics.AssertionResults = [..pluginMetrics.AssertionResults, ..pluginConstraints];
+        if (pluginMetrics is not null)
+        {
+            var pluginConstraints = AssertionEvaluator.EvaluateConstraints(scenario, pluginMetrics);
+            pluginMetrics.AssertionResults = [..pluginMetrics.AssertionResults, ..pluginConstraints];
+        }
 
-        // Task completion for all three
+        // Task completion
         if (scenario.Assertions is { Count: > 0 } || baselineConstraints.Count > 0)
         {
             baselineMetrics.TaskCompleted = baselineMetrics.AssertionResults.All(a => a.Passed);
             isolatedMetrics.TaskCompleted = isolatedMetrics.AssertionResults.All(a => a.Passed);
-            pluginMetrics.TaskCompleted = pluginMetrics.AssertionResults.All(a => a.Passed);
+            if (pluginMetrics is not null)
+                pluginMetrics.TaskCompleted = pluginMetrics.AssertionResults.All(a => a.Passed);
         }
         else
         {
             baselineMetrics.TaskCompleted = baselineMetrics.ErrorCount == 0;
             isolatedMetrics.TaskCompleted = isolatedMetrics.ErrorCount == 0;
-            pluginMetrics.TaskCompleted = pluginMetrics.ErrorCount == 0;
+            if (pluginMetrics is not null)
+                pluginMetrics.TaskCompleted = pluginMetrics.ErrorCount == 0;
         }
 
-        // Judge all three runs independently (failures are non-fatal)
+        // Judge runs independently (failures are non-fatal)
         var judgeOpts = new JudgeOptions(config.JudgeModel, config.Verbose, config.JudgeTimeout, baselineMetrics.WorkDir, skill.Path);
 
         var baselineJudgeTask = Services.Judge.JudgeRun(scenario, baselineMetrics, judgeOpts);
         var isolatedJudgeTask = Services.Judge.JudgeRun(
             scenario, isolatedMetrics, judgeOpts with { WorkDir = isolatedMetrics.WorkDir });
-        var pluginJudgeTask = Services.Judge.JudgeRun(
-            scenario, pluginMetrics, judgeOpts with { WorkDir = pluginMetrics.WorkDir });
+        Task<JudgeResult>? pluginJudgeTask = pluginMetrics is not null
+            ? Services.Judge.JudgeRun(scenario, pluginMetrics, judgeOpts with { WorkDir = pluginMetrics.WorkDir })
+            : null;
 
         var baselineJudge = await SafeJudge(baselineJudgeTask, "baseline", runLog);
         var isolatedJudge = await SafeJudge(isolatedJudgeTask, "isolated", runLog);
-        var pluginJudge = await SafeJudge(pluginJudgeTask, "plugin", runLog);
+        JudgeResult? pluginJudge = pluginJudgeTask is not null
+            ? await SafeJudge(pluginJudgeTask, "plugin", runLog) : null;
 
         var baselineResult = new RunResult(baselineMetrics, baselineJudge);
         var isolatedResult = new RunResult(isolatedMetrics, isolatedJudge);
-        var pluginResult = new RunResult(pluginMetrics, pluginJudge);
+        RunResult? pluginResult = pluginMetrics is not null && pluginJudge is not null
+            ? new RunResult(pluginMetrics, pluginJudge) : null;
 
         // Pairwise judging — compare baseline vs worse-scoring skilled run
         PairwiseJudgeResult? pairwise = null;
         if (usePairwise)
         {
-            var worseSkilled = isolatedJudge.OverallScore <= pluginJudge.OverallScore
-                ? isolatedMetrics : pluginMetrics;
+            // Pick the worse-scoring skilled run for pairwise; use isolated if no plugin run
+            var worseSkilled = (pluginJudge is not null && isolatedJudge.OverallScore > pluginJudge.OverallScore)
+                ? pluginMetrics! : isolatedMetrics;
             try
             {
                 pairwise = await Services.PairwiseJudge.Judge(
@@ -727,15 +769,20 @@ public static class ValidateCommand
         // Skill activation — check both skilled runs independently
         var isolatedActivation = MetricsCollector.ExtractSkillActivation(
             isolatedMetrics.Events, baselineMetrics.ToolCallBreakdown);
-        var pluginActivation = MetricsCollector.ExtractSkillActivation(
-            pluginMetrics.Events, baselineMetrics.ToolCallBreakdown);
 
         runLog(isolatedActivation.Activated
             ? $"🔌 Skill activated (isolated): skills={string.Join(", ", isolatedActivation.DetectedSkills)}"
             : "⚠️  Skill NOT activated (isolated)");
-        runLog(pluginActivation.Activated
-            ? $"🔌 Skill activated (plugin): skills={string.Join(", ", pluginActivation.DetectedSkills)}"
-            : "⚠️  Skill NOT activated (plugin)");
+
+        SkillActivationInfo? pluginActivation = null;
+        if (pluginMetrics is not null)
+        {
+            pluginActivation = MetricsCollector.ExtractSkillActivation(
+                pluginMetrics.Events, baselineMetrics.ToolCallBreakdown);
+            runLog(pluginActivation.Activated
+                ? $"🔌 Skill activated (plugin): skills={string.Join(", ", pluginActivation.DetectedSkills)}"
+                : "⚠️  Skill NOT activated (plugin)");
+        }
 
         if (config.Verbose)
             runLog("✓ complete");

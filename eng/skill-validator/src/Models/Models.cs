@@ -354,6 +354,11 @@ public sealed record ValidatorConfig
     public string? TestsDir { get; init; }
     public bool OverfittingCheck { get; init; } = true;
     public bool OverfittingFix { get; init; }
+    /// <summary>
+    /// When true, each scenario executes a third run with the full plugin loaded
+    /// via --plugin-dir. Set to false when the CLI does not support --plugin-dir.
+    /// </summary>
+    public bool PluginRunsEnabled { get; set; } = true;
 }
 
 public static class DefaultWeights
