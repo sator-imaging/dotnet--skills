@@ -54,7 +54,8 @@ public static class Comparator
         {
             ScenarioName = scenarioName,
             Baseline = baseline,
-            WithSkill = withSkill,
+            SkilledIsolated = withSkill,
+            SkilledPlugin = null,
             ImprovementScore = improvementScore,
             Breakdown = breakdown,
             PairwiseResult = pairwiseResult,
@@ -95,7 +96,8 @@ public static class Comparator
         if (requireCompletion)
         {
             bool regressed = comparisons.Any(c =>
-                c.Baseline.Metrics.TaskCompleted && !c.WithSkill.Metrics.TaskCompleted);
+                c.Baseline.Metrics.TaskCompleted &&
+                (!c.SkilledIsolated.Metrics.TaskCompleted || (c.SkilledPlugin is not null && !c.SkilledPlugin.Metrics.TaskCompleted)));
             if (regressed)
             {
                 return new SkillVerdict
@@ -133,6 +135,8 @@ public static class Comparator
             NormalizedGain = normalizedGain,
             ConfidenceInterval = ci,
             IsSignificant = significant,
+            IsolatedScore = comparisons.Average(c => c.IsolatedImprovementScore),
+            PluginScore = comparisons.Average(c => c.PluginImprovementScore),
             Reason = reason,
             FailureKind = passed ? null : "threshold",
         };
@@ -170,7 +174,12 @@ public static class Comparator
         foreach (var c in comparisons)
         {
             double pre = (c.Baseline.JudgeResult.OverallScore - 1) / 4.0;
-            double post = (c.WithSkill.JudgeResult.OverallScore - 1) / 4.0;
+            // Use the worse of isolated and plugin scores (consistent with min-scoring design)
+            double isolatedScore = c.SkilledIsolated.JudgeResult.OverallScore;
+            double effectiveScore = c.SkilledPlugin is not null
+                ? Math.Min(isolatedScore, c.SkilledPlugin.JudgeResult.OverallScore)
+                : isolatedScore;
+            double post = (effectiveScore - 1) / 4.0;
 
             if (pre >= 1)
                 totalGain += post >= pre ? 0 : post - pre;

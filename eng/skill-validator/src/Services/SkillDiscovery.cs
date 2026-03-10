@@ -223,6 +223,55 @@ public static partial class SkillDiscovery
     // --- Plugin discovery ---
 
     /// <summary>
+    /// For a given skill, find its plugin root directory (the directory containing plugin.json).
+    /// Returns the plugin root path and the parsed PluginInfo.
+    /// </summary>
+    public static (string PluginRoot, PluginInfo Plugin)? FindPluginContext(SkillInfo skill)
+    {
+        var pluginRoot = FindPluginRoot(skill.Path);
+        if (pluginRoot is null) return null;
+
+        var pluginJsonPath = Path.Combine(pluginRoot, "plugin.json");
+        var plugin = PluginValidator.ParsePluginJson(pluginJsonPath);
+        if (plugin is null) return null;
+
+        return (pluginRoot, plugin);
+    }
+
+    /// <summary>
+    /// Groups discovered skills by their parent plugin root.
+    /// Returns a dictionary: pluginRoot -> (PluginInfo, skills[])
+    /// Skills without a plugin are reported as errors and excluded.
+    /// </summary>
+    public static (Dictionary<string, (PluginInfo Plugin, List<SkillInfo> Skills)> Groups, List<string> Errors)
+        GroupSkillsByPlugin(IReadOnlyList<SkillInfo> skills)
+    {
+        var groups = new Dictionary<string, (PluginInfo Plugin, List<SkillInfo> Skills)>(
+            StringComparer.OrdinalIgnoreCase);
+        var errors = new List<string>();
+
+        foreach (var skill in skills)
+        {
+            var context = FindPluginContext(skill);
+            if (context is null)
+            {
+                errors.Add($"Skill '{skill.Name}' at '{skill.Path}' is not inside a plugin directory (no plugin.json found). All skills must belong to a plugin.");
+                continue;
+            }
+
+            var (root, plugin) = context.Value;
+            if (!groups.TryGetValue(root, out var group))
+            {
+                group = (plugin, []);
+                groups[root] = group;
+            }
+            group.Skills.Add(skill);
+        }
+
+        return (groups, errors);
+    }
+
+    /// <summary>
     /// Discover plugin.json files from plugin directories reachable from the given paths.
     /// </summary>
     public static IReadOnlyList<PluginInfo> DiscoverPlugins(IReadOnlyList<string> skillPaths)

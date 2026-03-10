@@ -14,45 +14,68 @@ public sealed record RunOptions(
     string? EvalPath,
     string Model,
     bool Verbose,
+    string? PluginRoot = null,
     Action<string>? Log = null);
 
 public static class AgentRunner
 {
-    private static CopilotClient? _sharedClient;
+    private static readonly ConcurrentDictionary<string, CopilotClient> _pluginClients = new(StringComparer.OrdinalIgnoreCase);
     private static readonly SemaphoreSlim _clientLock = new(1, 1);
     private static readonly ConcurrentBag<string> _workDirs = [];
+    private static string? _capturedGitHubToken;
+    private static bool _tokenCaptured;
 
     /// <summary>
-    /// Returns the shared <see cref="CopilotClient"/>, creating it on first call.
-    /// Must be called before executing any untrusted workloads (eval scenarios,
-    /// setup commands).
+    /// Capture GITHUB_TOKEN once at startup so multiple clients can share it
+    /// and the env var is cleared from child processes.
     /// </summary>
-    public static async Task<CopilotClient> GetSharedClient(bool verbose)
+    public static void CaptureGitHubToken()
     {
-        if (_sharedClient is not null) return _sharedClient;
+        if (_tokenCaptured) return;
+        _capturedGitHubToken = Environment.GetEnvironmentVariable("GITHUB_TOKEN");
+        if (!string.IsNullOrEmpty(_capturedGitHubToken))
+            Environment.SetEnvironmentVariable("GITHUB_TOKEN", null);
+        _tokenCaptured = true;
+    }
+
+    /// <summary>
+    /// Returns a CopilotClient configured for the given plugin.
+    /// The client is created once per plugin root and reused.
+    /// Baseline and skilled-isolated runs pass null (no-plugin client).
+    /// Skilled-plugin runs pass the plugin root path.
+    /// </summary>
+    public static async Task<CopilotClient> GetPluginClient(
+        string? pluginRoot, bool verbose)
+    {
+        var key = pluginRoot ?? "";
+
+        if (_pluginClients.TryGetValue(key, out var existing))
+            return existing;
 
         await _clientLock.WaitAsync();
         try
         {
-            if (_sharedClient is not null) return _sharedClient;
+            if (_pluginClients.TryGetValue(key, out existing))
+                return existing;
+
+            CaptureGitHubToken();
 
             var options = new CopilotClientOptions
             {
                 LogLevel = verbose ? "info" : "none",
             };
 
-            var githubToken = Environment.GetEnvironmentVariable("GITHUB_TOKEN");
-            if (!string.IsNullOrEmpty(githubToken))
-            {
-                options.GitHubToken = githubToken;
-                // Clear the token from the environment so child processes
-                // (e.g. LLM-generated code, eval shell commands) cannot read it.
-                Environment.SetEnvironmentVariable("GITHUB_TOKEN", null);
-            }
+            if (!string.IsNullOrEmpty(_capturedGitHubToken))
+                options.GitHubToken = _capturedGitHubToken;
 
-            _sharedClient = new CopilotClient(options);
-            await _sharedClient.StartAsync();
-            return _sharedClient;
+            // Add --plugin-dir for plugin-backed skills
+            if (pluginRoot is not null)
+                options.CliArgs = ["--plugin-dir", pluginRoot];
+
+            var client = new CopilotClient(options);
+            await client.StartAsync();
+            _pluginClients[key] = client;
+            return client;
         }
         finally
         {
@@ -60,14 +83,26 @@ public static class AgentRunner
         }
     }
 
-    public static async Task StopSharedClient()
+    /// <summary>
+    /// Backward-compatible alias — returns the no-plugin client.
+    /// Used by judge sessions that don't need plugin loading.
+    /// </summary>
+    public static Task<CopilotClient> GetSharedClient(bool verbose)
+        => GetPluginClient(null, verbose);
+
+    /// <summary>Stop all plugin clients (including the no-plugin client).</summary>
+    public static async Task StopAllClients()
     {
-        if (_sharedClient is not null)
+        foreach (var (_, client) in _pluginClients)
         {
-            await _sharedClient.StopAsync();
-            _sharedClient = null;
+            try { await client.StopAsync(); }
+            catch { /* best effort */ }
         }
+        _pluginClients.Clear();
     }
+
+    /// <summary>Backward-compatible alias.</summary>
+    public static Task StopSharedClient() => StopAllClients();
 
     /// <summary>Remove all temporary working directories created during runs.</summary>
     public static Task CleanupWorkDirs()
@@ -81,7 +116,7 @@ public static class AgentRunner
         }));
     }
 
-    public static bool CheckPermission(PermissionRequest request, string workDir, string? skillPath)
+    public static bool CheckPermission(PermissionRequest request, string workDir, string? skillPath, string? pluginRoot = null)
     {
         string? reqPath = null;
         if (request.ExtensionData is { } data)
@@ -97,6 +132,7 @@ public static class AgentRunner
         var resolved = Path.GetFullPath(reqPath);
         var allowedDirs = new List<string> { Path.GetFullPath(workDir) };
         if (skillPath is not null) allowedDirs.Add(Path.GetFullPath(skillPath));
+        if (pluginRoot is not null) allowedDirs.Add(Path.GetFullPath(pluginRoot));
 
         return allowedDirs.Any(dir =>
             resolved.Equals(dir, StringComparison.OrdinalIgnoreCase) ||
@@ -104,7 +140,7 @@ public static class AgentRunner
     }
 
     internal static SessionConfig BuildSessionConfig(
-        SkillInfo? skill, string model, string workDir,
+        SkillInfo? skill, string? pluginRoot, string model, string workDir,
         IReadOnlyDictionary<string, MCPServerDef>? mcpServers = null)
     {
         var skillPath = skill is not null ? Path.GetDirectoryName(skill.Path) : null;
@@ -115,37 +151,31 @@ public static class AgentRunner
         _workDirs.Add(configDir);
 
         // Convert MCPServerDef records to the SDK's Dictionary<string, object> shape
-        Dictionary<string, object>? sdkMcp = null;
-        if (mcpServers is { Count: > 0 })
-        {
-            sdkMcp = new Dictionary<string, object>();
-            foreach (var (name, def) in mcpServers)
-            {
-                var entry = new Dictionary<string, object>
-                {
-                    ["type"] = def.Type ?? "stdio",
-                    ["command"] = def.Command,
-                    ["args"] = def.Args,
-                    ["tools"] = def.Tools ?? ["*"],
-                };
-                if (def.Env is not null) entry["env"] = def.Env;
-                if (def.Cwd is not null) entry["cwd"] = def.Cwd;
-                sdkMcp[name] = entry;
-            }
-        }
+        Dictionary<string, object>? sdkMcp = ConvertMcpServers(mcpServers);
+
+        // Three run types:
+        // 1. Baseline (skill == null, pluginRoot == null): no skills, no plugin.
+        // 2. Skilled-isolated (skill != null, pluginRoot == null): single skill via SkillDirectories.
+        // 3. Skilled-plugin (skill != null, pluginRoot != null): entire plugin via --plugin-dir on client.
+        //
+        // For skilled-plugin, SkillDirectories is empty because --plugin-dir handles loading.
+        bool pluginLoaded = pluginRoot is not null;
 
         return new SessionConfig
         {
             Model = model,
             Streaming = true,
             WorkingDirectory = workDir,
-            SkillDirectories = skill is not null ? [skillPath!] : [],
+            // Skilled-plugin: empty (CLI loads skills from plugin).
+            // Skilled-isolated: [skillPath] (single skill directory).
+            // Baseline: empty (no skills).
+            SkillDirectories = pluginLoaded ? [] : (skill is not null ? [skillPath!] : []),
             ConfigDir = configDir,
-            McpServers = sdkMcp,
+            McpServers = pluginLoaded ? null : sdkMcp, // Plugin's MCP servers come via --plugin-dir
             InfiniteSessions = new InfiniteSessionConfig { Enabled = false },
             OnPermissionRequest = (request, _) =>
             {
-                var result = CheckPermission(request, workDir, skillPath);
+                var result = CheckPermission(request, workDir, skillPath, pluginRoot);
                 return Task.FromResult(new PermissionRequestResult
                 {
                     Kind = result ? "approved" : "denied-by-rules",
@@ -154,11 +184,37 @@ public static class AgentRunner
         };
     }
 
+    private static Dictionary<string, object>? ConvertMcpServers(
+        IReadOnlyDictionary<string, MCPServerDef>? mcpServers)
+    {
+        if (mcpServers is not { Count: > 0 })
+            return null;
+
+        var sdkMcp = new Dictionary<string, object>();
+        foreach (var (name, def) in mcpServers)
+        {
+            var entry = new Dictionary<string, object>
+            {
+                ["type"] = def.Type ?? "stdio",
+                ["command"] = def.Command,
+                ["args"] = def.Args,
+                ["tools"] = def.Tools ?? ["*"],
+            };
+            if (def.Env is not null) entry["env"] = def.Env;
+            if (def.Cwd is not null) entry["cwd"] = def.Cwd;
+            sdkMcp[name] = entry;
+        }
+        return sdkMcp;
+    }
+
     public static async Task<RunMetrics> RunAgent(RunOptions options)
     {
+        var runType = options.Skill is null ? "baseline"
+            : options.PluginRoot is not null ? "skilled-plugin"
+            : "skilled-isolated";
         return await RetryHelper.ExecuteWithRetry(
             async ct => await RunAgentCore(options, ct),
-            label: $"RunAgent({options.Scenario.Name}, {(options.Skill is not null ? "skilled" : "baseline")})",
+            label: $"RunAgent({options.Scenario.Name}, {runType})",
             maxRetries: 2,
             baseDelayMs: 5_000,
             totalTimeoutMs: (options.Scenario.Timeout + 60) * 1000);
@@ -180,10 +236,12 @@ public static class AgentRunner
 
         try
         {
-            var client = await GetSharedClient(options.Verbose);
+            // Baseline / skilled-isolated: PluginRoot is null → no-plugin client
+            // Skilled-plugin: PluginRoot is set → plugin client (whole plugin loaded)
+            var client = await GetPluginClient(options.PluginRoot, options.Verbose);
 
             await using var session = await client.CreateSessionAsync(
-                BuildSessionConfig(options.Skill, options.Model, workDir, options.Skill?.McpServers));
+                BuildSessionConfig(options.Skill, options.PluginRoot, options.Model, workDir, options.Skill?.McpServers));
 
             var done = new TaskCompletionSource();
             var effectiveTimeout = options.Scenario.Timeout;

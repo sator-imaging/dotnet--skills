@@ -230,15 +230,27 @@ public sealed class ScenarioComparison
 {
     public required string ScenarioName { get; init; }
     public required RunResult Baseline { get; init; }
-    public required RunResult WithSkill { get; init; }
+    public required RunResult SkilledIsolated { get; init; }
+    public RunResult? SkilledPlugin { get; init; }
     public required double ImprovementScore { get; init; }
+    public double IsolatedImprovementScore { get; init; }
+    public double PluginImprovementScore { get; init; }
     public required MetricBreakdown Breakdown { get; init; }
+    public MetricBreakdown? IsolatedBreakdown { get; init; }
+    public MetricBreakdown? PluginBreakdown { get; init; }
     public PairwiseJudgeResult? PairwiseResult { get; init; }
     public IReadOnlyList<double>? PerRunScores { get; set; }
-    public SkillActivationInfo? SkillActivation { get; set; }
+    public SkillActivationInfo? SkillActivationIsolated { get; set; }
+    public SkillActivationInfo? SkillActivationPlugin { get; set; }
     public bool TimedOut { get; set; }
     /// <summary>When false, non-activation is expected (negative test) and should not flag the verdict.</summary>
     public bool ExpectActivation { get; set; } = true;
+
+    // Backward-compatible alias for JSON deserialization of older results files
+    [JsonIgnore]
+    public RunResult WithSkill => SkilledIsolated;
+    [JsonIgnore]
+    public SkillActivationInfo? SkillActivation => SkillActivationIsolated;
 }
 
 // --- Verdict ---
@@ -253,6 +265,8 @@ public sealed class SkillVerdict
     public double? NormalizedGain { get; init; }
     public ConfidenceInterval? ConfidenceInterval { get; init; }
     public bool? IsSignificant { get; init; }
+    public double? IsolatedScore { get; set; }
+    public double? PluginScore { get; set; }
     public required string Reason { get; set; }
     /// <summary>Categorizes why the verdict failed, if it did.</summary>
     public string? FailureKind { get; set; }

@@ -20,7 +20,7 @@ public class BuildSessionConfigTests
     [Fact]
     public void SetsSkillDirectoriesToParentOfSkillPath()
     {
-        var config = AgentRunner.BuildSessionConfig(MockSkill, "gpt-4.1", "C:\\tmp\\work");
+        var config = AgentRunner.BuildSessionConfig(MockSkill, null, "gpt-4.1", "C:\\tmp\\work");
         Assert.Single(config.SkillDirectories!);
         Assert.Equal(Path.GetDirectoryName(MockSkill.Path), config.SkillDirectories![0]);
     }
@@ -28,14 +28,14 @@ public class BuildSessionConfigTests
     [Fact]
     public void SetsWorkingDirectoryToWorkDir()
     {
-        var config = AgentRunner.BuildSessionConfig(MockSkill, "gpt-4.1", "C:\\tmp\\work");
+        var config = AgentRunner.BuildSessionConfig(MockSkill, null, "gpt-4.1", "C:\\tmp\\work");
         Assert.Equal("C:\\tmp\\work", config.WorkingDirectory);
     }
 
     [Fact]
     public void SetsConfigDirToUniqueTempDirForSkillIsolation()
     {
-        var config = AgentRunner.BuildSessionConfig(MockSkill, "gpt-4.1", "C:\\tmp\\work");
+        var config = AgentRunner.BuildSessionConfig(MockSkill, null, "gpt-4.1", "C:\\tmp\\work");
         Assert.NotEqual("C:\\tmp\\work", config.ConfigDir);
         Assert.StartsWith(Path.GetTempPath(), config.ConfigDir);
         Assert.True(Directory.Exists(config.ConfigDir));
@@ -44,7 +44,7 @@ public class BuildSessionConfigTests
     [Fact]
     public void SetsConfigDirToUniqueTempDirEvenWithoutSkill()
     {
-        var config = AgentRunner.BuildSessionConfig(null, "gpt-4.1", "C:\\tmp\\work");
+        var config = AgentRunner.BuildSessionConfig(null, null, "gpt-4.1", "C:\\tmp\\work");
         Assert.NotEqual("C:\\tmp\\work", config.ConfigDir);
         Assert.StartsWith(Path.GetTempPath(), config.ConfigDir);
     }
@@ -52,36 +52,36 @@ public class BuildSessionConfigTests
     [Fact]
     public void EachCallGetsUniqueConfigDir()
     {
-        var config1 = AgentRunner.BuildSessionConfig(null, "gpt-4.1", "C:\\tmp\\work");
-        var config2 = AgentRunner.BuildSessionConfig(null, "gpt-4.1", "C:\\tmp\\work");
+        var config1 = AgentRunner.BuildSessionConfig(null, null, "gpt-4.1", "C:\\tmp\\work");
+        var config2 = AgentRunner.BuildSessionConfig(null, null, "gpt-4.1", "C:\\tmp\\work");
         Assert.NotEqual(config1.ConfigDir, config2.ConfigDir);
     }
 
     [Fact]
     public void SetsEmptySkillDirectoriesWhenNoSkill()
     {
-        var config = AgentRunner.BuildSessionConfig(null, "gpt-4.1", "C:\\tmp\\work");
+        var config = AgentRunner.BuildSessionConfig(null, null, "gpt-4.1", "C:\\tmp\\work");
         Assert.Empty(config.SkillDirectories!);
     }
 
     [Fact]
     public void PassesModelThrough()
     {
-        var config = AgentRunner.BuildSessionConfig(MockSkill, "claude-opus-4.6", "C:\\tmp\\work");
+        var config = AgentRunner.BuildSessionConfig(MockSkill, null, "claude-opus-4.6", "C:\\tmp\\work");
         Assert.Equal("claude-opus-4.6", config.Model);
     }
 
     [Fact]
     public void DisablesInfiniteSessions()
     {
-        var config = AgentRunner.BuildSessionConfig(MockSkill, "gpt-4.1", "C:\\tmp\\work");
+        var config = AgentRunner.BuildSessionConfig(MockSkill, null, "gpt-4.1", "C:\\tmp\\work");
         Assert.False(config.InfiniteSessions!.Enabled);
     }
 
     [Fact]
     public void UsesOnPermissionRequestNotPreToolUseHook()
     {
-        var config = AgentRunner.BuildSessionConfig(MockSkill, "gpt-4.1", "C:\\tmp\\work");
+        var config = AgentRunner.BuildSessionConfig(MockSkill, null, "gpt-4.1", "C:\\tmp\\work");
         Assert.NotNull(config.OnPermissionRequest);
         Assert.Null(config.Hooks);
     }
@@ -96,7 +96,7 @@ public class BuildSessionConfigTests
                 Args: ["run", "--project", "server"],
                 Tools: ["load_data", "get_results"])
         };
-        var config = AgentRunner.BuildSessionConfig(MockSkill, "gpt-4.1", "C:\\tmp\\work", mcpServers);
+        var config = AgentRunner.BuildSessionConfig(MockSkill, null, "gpt-4.1", "C:\\tmp\\work", mcpServers);
         Assert.NotNull(config.McpServers);
         Assert.True(config.McpServers.ContainsKey("test-mcp"));
     }
@@ -104,8 +104,34 @@ public class BuildSessionConfigTests
     [Fact]
     public void OmitsMcpServersWhenNull()
     {
-        var config = AgentRunner.BuildSessionConfig(MockSkill, "gpt-4.1", "C:\\tmp\\work");
+        var config = AgentRunner.BuildSessionConfig(MockSkill, null, "gpt-4.1", "C:\\tmp\\work");
         Assert.Null(config.McpServers);
+    }
+
+    [Fact]
+    public void PluginRootClearsSkillDirectoriesAndMcpServers()
+    {
+        var mcpServers = new Dictionary<string, MCPServerDef>
+        {
+            ["test-mcp"] = new MCPServerDef(
+                Command: "dotnet",
+                Args: ["run"],
+                Tools: ["t1"])
+        };
+        var config = AgentRunner.BuildSessionConfig(MockSkill, "/plugins/dotnet", "gpt-4.1", "C:\\tmp\\work", mcpServers);
+        // When pluginRoot is set, SkillDirectories should be empty (--plugin-dir handles loading)
+        Assert.Empty(config.SkillDirectories!);
+        // McpServers should be null (loaded via plugin)
+        Assert.Null(config.McpServers);
+    }
+
+    [Fact]
+    public void PluginRootNullPreservesSkillDirectories()
+    {
+        var config = AgentRunner.BuildSessionConfig(MockSkill, null, "gpt-4.1", "C:\\tmp\\work");
+        // Without pluginRoot, SkillDirectories should contain the skill's parent
+        Assert.Single(config.SkillDirectories!);
+        Assert.Equal(Path.GetDirectoryName(MockSkill.Path), config.SkillDirectories![0]);
     }
 }
 
