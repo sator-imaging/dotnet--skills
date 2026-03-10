@@ -24,6 +24,9 @@ env:
 
 jobs:
   build:
+    # Don't run scheduled builds on forked repositories — forks that enable
+    # Actions would otherwise consume the fork owner's minutes indefinitely.
+    if: !(github.event_name == 'schedule' && github.event.repository.fork)
     strategy:
       fail-fast: false
       matrix:
